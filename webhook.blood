@@ -1,0 +1,72 @@
+namespace vamp_stripe
+
+@derive(Copy, Eq)
+pub enum Endpoint { Platform, Connect }
+
+@derive(Copy, Eq, Show)
+pub enum WebhookError { Configuration, Size, Signature, Timestamp, Payload, Account }
+
+pub struct Event {
+    pub id: str
+    pub kind: str
+    pub livemode: bool
+    pub account: Option<str>
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    id: str
+    object: str
+    type: str
+    livemode: bool
+    account: Option<str> = .None
+}
+
+priv fn identifier(value: str, prefix: str) -> bool {
+    if !value.starts_with(prefix) || value.len() <= prefix.len() || value.len() > 255 { return false }
+    for i in prefix.len()..value.len() {
+        if !std.text.is_ascii_alnum(value.byte(i)) && value.byte(i) != '_' { return false }
+    }
+    true
+}
+
+/// Authenticate untouched request bytes before decoding any event fields.
+/// The caller supplies the endpoint's secret and current Unix time in seconds.
+pub fn verify_event(raw: [u8], signature: str, secret: str, now: u64, endpoint: Endpoint)
+    -> Event fails { WebhookError } {
+    if !secret.starts_with("whsec_") || secret.len() <= 6 { fail .Configuration }
+    if raw.len > 1_048_576 || signature.len() > 4096 { fail .Size }
+    let timestamp = ""
+    let tags: Vec<str> = []
+    for item in signature.split(",") {
+        let pair = item.trim().split_once("=") ?? continue
+        if pair.before == "t" {
+            if !timestamp.is_empty() || pair.after.is_empty() { fail .Timestamp }
+            timestamp = pair.after.clone()
+        } else if pair.before == "v1" && pair.after.len() == 64 {
+            tags.push(pair.after.clone())
+        }
+    }
+    let seconds = timestamp.parse_u64() ?? fail WebhookError.Timestamp
+    if seconds == 0 || timestamp != "$seconds" { fail .Timestamp }
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(timestamp)
+    mac.update(".")
+    mac.update(raw)
+    let expected = mac.finish()
+    defer std.mem.volatile_zero(mut expected)
+    let verified = false
+    for tag in tags {
+        let bytes = std.enc.hex_decode_vec(tag) ?? continue
+        if std.crypto.ct_eq(expected, bytes.view_of()) { verified = true }
+    }
+    if !verified { fail .Signature }
+    let age = if seconds > now { seconds - now } else { now - seconds }
+    if age > 300 { fail .Timestamp }
+    let event = std.json.decode_bytes<Envelope>(raw) ?? fail WebhookError.Payload
+    if !identifier(event.id, "evt_") || event.object != "event" || event.type.is_empty() { fail .Payload }
+    if event.account is .Some(id) {
+        if endpoint != .Connect || !identifier(id, "acct_") { fail .Account }
+    } else if endpoint != .Platform { fail .Account }
+    Event { id: event.id.clone(), kind: event.type.clone(), livemode: event.livemode, account: event.account.clone() }
+}

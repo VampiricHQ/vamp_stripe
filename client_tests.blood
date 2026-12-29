@@ -1,0 +1,112 @@
+namespace vamp_stripe
+
+priv fn sandbox() -> Client { Client { key: "sk_test_example", account: .Connected { id: "acct_demo" } } }
+
+priv fn order() -> Checkout {
+    Checkout { mode: .Subscription, items: [Item { price: "price_demo", quantity: 2 }],
+        reference: "order +&=27", customer: .Some("cus_demo"), automatic_tax: true,
+        success_url: "https://example.org/ok?id={CHECKOUT_SESSION_ID}", cancel_url: "https://example.org/back" }
+}
+
+priv const SESSION: str = r#"{"object":"checkout.session","id":"cs_test_1","client_reference_id":"order +&=27","livemode":false,"status":"open","url":"https://checkout.stripe.com/c/pay/test","extra":true}"#
+
+test "connected subscription uses the tenant account, stable key and encoded fields" {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/v1/checkout/sessions", 200, SESSION)
+        let session = sandbox().create_checkout(order(), "order:27:v1")?
+        assert session.id == "cs_test_1" && session.status == "open"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 1 && calls[0].url == "https://api.stripe.com/v1/checkout/sessions"
+        assert calls[0].headers.get("Stripe-Account") == .Some("acct_demo")
+        assert calls[0].headers.get("Authorization") == .Some("Bearer sk_test_example")
+        assert calls[0].headers.get("Idempotency-Key") == .Some("order:27:v1")
+        assert calls[0].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        let .Text { data } = calls[0].body else { fail std.NotFound {} }
+        assert data.contains("mode=subscription") && data.contains("client_reference_id=order+%2B%26%3D27")
+        assert data.contains("line_items%5B0%5D%5Bprice%5D=price_demo")
+        assert data.contains("line_items%5B0%5D%5Bquantity%5D=2")
+        assert data.contains("automatic_tax%5Benabled%5D=true") && data.contains("customer=cus_demo")
+        assert data.contains("id%3D%7BCHECKOUT_SESSION_ID%7D")
+    }
+}
+
+test "platform lookup and expiry do not inherit a connected account" {
+    provide { http.Client.Stub(.{}) } {
+        let platform = Client { key: "rk_test_example", account: .Platform }
+        http.ClientStubCtrl.on_get("/v1/checkout/sessions/cs_test_1", 200, SESSION)
+        http.ClientStubCtrl.on_post("/v1/checkout/sessions/cs_test_1/expire", 200,
+            r#"{"id":"cs_test_1","object":"checkout.session","livemode":false,"status":"expired","url":null}"#)
+        assert sandbox().retrieve_checkout("cs_test_1")?.status == "open"
+        assert platform.retrieve_checkout("cs_test_1")?.status == "open"
+        assert platform.expire_checkout("cs_test_1", "expire:1")?.status == "expired"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3 && calls[0].headers.contains("Stripe-Account")
+        assert !calls[1].headers.contains("Stripe-Account") && !calls[1].headers.contains("Idempotency-Key")
+        assert calls[2].headers.get("Idempotency-Key") == .Some("expire:1")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a mismatched order, live response or unexpected redirect domain fails closed" {
+    provide { http.Client.Stub(.{}) } {
+        for bad in [SESSION.replace("order +&=27", "other"), SESSION.replace("false", "true"),
+                    SESSION.replace("checkout.stripe.com", "checkout.stripe.com.example.org")] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/checkout/sessions", 200, bad)
+            assert (try sandbox().create_checkout(order(), "order:27")) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "portal is bound to customer and refunds preserve exact minor units" {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/v1/billing_portal/sessions", 200,
+            r#"{"id":"bps_test","object":"billing_portal.session","customer":"cus_12","livemode":false,"url":"https://billing.stripe.com/p/session/test"}"#)
+        let refund = r#"{"id":"re_7","object":"refund","payment_intent":"pi_1","amount":1234,"currency":"cad","status":"pending"}"#
+        http.ClientStubCtrl.on_post("/v1/refunds", 200, refund)
+        http.ClientStubCtrl.on_get("/v1/refunds/re_7", 200, refund)
+        assert sandbox().create_portal("cus_12", "https://example.org/back", "portal:12")?.id == "bps_test"
+        assert sandbox().create_refund("pi_1", 1234, "refund:7")?.status == "pending"
+        assert sandbox().retrieve_refund("re_7")?.amount == 1234
+        let calls = http.ClientStubCtrl.requests()
+        assert calls[1].body == .Text { data: "payment_intent=pi_1&amount=1234" }
+        assert (try sandbox().create_refund("pi_2", 1234, "refund:8")) is .Err(.InvalidResponse)
+        assert (try sandbox().create_portal("cus_other", "https://example.org/back", "portal:13")) is .Err(.InvalidResponse)
+    }
+}
+
+test "invalid inputs and live keys fail before any network request" {
+    provide { http.Client.Stub(.{}) } {
+        let bad = order()
+        bad.items[0].quantity = 0
+        assert (try sandbox().create_checkout(bad, "order:1")) is .Err(.Input)
+        assert (try sandbox().create_checkout(order(), "")) is .Err(.Input)
+        assert (try sandbox().retrieve_checkout("cs_test_1?expand[]=foo")) is .Err(.Input)
+        assert (try sandbox().create_portal("cus_123", "http://example.org", "x")) is .Err(.Input)
+        assert (try sandbox().create_refund("pi_1", 0, "refund")) is .Err(.Input)
+        assert (try sandbox().create_refund("pi_1", 42, "x\nInjected: z")) is .Err(.Input)
+        let broken = sandbox()
+        broken.account = .Connected { id: "" }
+        assert (try broken.retrieve_refund("re_1")) is .Err(.Configuration)
+        broken.account = .Platform
+        broken.key = "sk_live_do_not_use"
+        assert (try broken.retrieve_refund("re_1")) is .Err(.Configuration)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "errors are typed, redact response bodies, never follow redirects or automatically retry" {
+    provide { http.Client.Stub(.{}) } {
+        let expected: Vec<(u16, ApiError)> = [(429, .RateLimited), (503, .Unavailable { status: 503 }),
+            (402, .Declined), (403, .Unauthorized), (409, .Conflict), (302, .Rejected { status: 302 }),
+            (200, .InvalidResponse)]
+        for (status, reason) in expected {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/checkout/sessions/cs_test_1", status, "sensitive")
+            let .Err(issue) = try sandbox().retrieve_checkout("cs_test_1") else { fail std.NotFound {} }
+            assert issue == reason
+        }
+        assert http.ClientStubCtrl.request_count() == expected.len()
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

@@ -1,0 +1,147 @@
+namespace vamp_stripe
+
+pub enum Account { Platform, Connected { id: str } }
+
+/// Construct at the point of use. Never print or persist a client.
+pub struct Client {
+    pub key: str
+    pub account: Account
+    pub version: str = "2026-12-16.endive"
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApiError {
+    Configuration, Input, Transport, InvalidResponse, Unauthorized,
+    Declined, Conflict, RateLimited, Rejected { status: u16 }, Unavailable { status: u16 }
+}
+
+priv fn form(mut body: str, name: str, value: str) {
+    if !body.is_empty() { body.push("&") }
+    std.url.encode_form(mut body, name)
+    body.push("=")
+    std.url.encode_form(mut body, value)
+}
+
+priv fn https(url: str) -> bool {
+    if url.len() > 4096 || !url.starts_with("https://") { return false }
+    let parsed = std.url.parse_view(url) ?? return false
+    !parsed.host.is_empty() && parsed.userinfo.is_empty()
+}
+
+priv fn token(value: str) -> bool {
+    if value.is_empty() || value.len() > 255 { return false }
+    for i in 0..value.len() {
+        if value.byte(i) <= ' ' || value.byte(i) >= 127 { return false }
+    }
+    true
+}
+
+/// Only the typed operations below supply paths. No caller-supplied host or redirect handling.
+priv fn request<T: std.Json>(client: Client, path: str, key: Option<str>, body: str)
+    -> T needs { http.Client } fails { ApiError } {
+    if !identifier(client.key, "sk_test_") && !identifier(client.key, "rk_test_") { fail .Configuration }
+    if !token(client.version) { fail .Configuration }
+    let url = "https://api.stripe.com/v1/$path"
+    let req = if key is .Some(idempotency) {
+        if !token(idempotency) { fail .Input }
+        let post = http.ClientRequest.post(url).with_text_body(body)
+        post.headers.set("Idempotency-Key", idempotency) ?? fail ApiError.Input
+        post.headers.set("Content-Type", "application/x-www-form-urlencoded") ?? fail ApiError.Input
+        post
+    } else { http.ClientRequest.get(url) }
+    if client.account is .Connected { id } {
+        if !identifier(id, "acct_") { fail .Configuration }
+        req.headers.set("Stripe-Account", id) ?? fail ApiError.Configuration
+    }
+    req.headers.set("Stripe-Version", client.version) ?? fail ApiError.Configuration
+    req.timeout = http.ClientTimeout { connect_ms: 3000, headers_ms: 8000, idle_ms: 5000, total_ms: 15000 }
+    req.max_response_bytes = 1_048_576
+    let authorized = req.with_bearer(client.key) ?? fail ApiError.Configuration
+    let response = http.Client.execute(authorized) ?? fail ApiError.Transport
+    let status = response.status
+    if status == 401 || status == 403 { fail .Unauthorized }
+    if status == 402 { fail .Declined }
+    if status == 409 { fail .Conflict }
+    if status == 429 { fail .RateLimited }
+    if status >= 500 { fail .Unavailable { status } }
+    if !response.is_ok() { fail .Rejected { status } }
+    response.json<T>() ?? fail ApiError.InvalidResponse
+}
+
+@derive(Copy, Eq)
+pub enum Mode { Payment, Subscription }
+pub struct Item { pub price: str, pub quantity: u64 = 1 }
+pub struct Checkout {
+    pub mode: Mode
+    pub items: Vec<Item>
+    pub reference: str
+    pub success_url: str
+    pub cancel_url: str
+    pub customer: Option<str> = .None
+    pub automatic_tax: bool = false
+}
+
+@derive(std.Json)
+pub struct Session {
+    pub id: str
+    pub object: str
+    pub livemode: bool
+    pub status: str
+    pub url: Option<str> = .None
+    pub client_reference_id: Option<str> = .None
+    pub payment_status: Option<str> = .None
+    pub amount_total: Option<u64> = .None
+    pub currency: Option<str> = .None
+    pub payment_intent: Option<str> = .None
+    pub subscription: Option<str> = .None
+}
+
+priv fn valid_session(session: Session) -> bool {
+    session.object == "checkout.session" && identifier(session.id, "cs_test_") && !session.livemode
+}
+
+pub fn Client.create_checkout(client: Client, checkout: Checkout, key: str)
+    -> Session needs { http.Client } fails { ApiError } {
+    if checkout.items.is_empty() || checkout.items.len() > 20 ||
+        checkout.reference.trim().is_empty() || checkout.reference.len() > 200 ||
+        !https(checkout.success_url) || !https(checkout.cancel_url) { fail .Input }
+    let body = ""
+    form(mut body, "mode", if checkout.mode == .Payment { "payment" } else { "subscription" })
+    form(mut body, "success_url", checkout.success_url)
+    form(mut body, "cancel_url", checkout.cancel_url)
+    form(mut body, "client_reference_id", checkout.reference)
+    if checkout.customer is .Some(customer) {
+        if !identifier(customer, "cus_") { fail .Input }
+        form(mut body, "customer", customer)
+        if checkout.automatic_tax { form(mut body, "customer_update[address]", "auto") }
+    }
+    if checkout.automatic_tax { form(mut body, "automatic_tax[enabled]", "true") }
+    for i in 0..checkout.items.len() {
+        let item = checkout.items[i]
+        if !identifier(item.price, "price_") || item.quantity == 0 { fail .Input }
+        form(mut body, "line_items[$i][price]", item.price)
+        form(mut body, "line_items[$i][quantity]", "${item.quantity}")
+    }
+    let result = request<Session>(client, "checkout/sessions", .Some(key.clone()), body)?
+    let url = result.url ?? fail ApiError.InvalidResponse
+    if !valid_session(result) || result.status != "open" || result.client_reference_id != .Some(checkout.reference.clone()) ||
+        !url.starts_with("https://checkout.stripe.com/") ||
+        !https(url) { fail .InvalidResponse }
+    result
+}
+
+pub fn Client.retrieve_checkout(client: Client, id: str)
+    -> Session needs { http.Client } fails { ApiError } {
+    if !identifier(id, "cs_test_") { fail .Input }
+    let result = request<Session>(client, "checkout/sessions/$id", .None, "")?
+    if !valid_session(result) || result.id != id { fail .InvalidResponse }
+    result
+}
+
+pub fn Client.expire_checkout(client: Client, id: str, key: str)
+    -> Session needs { http.Client } fails { ApiError } {
+    if !identifier(id, "cs_test_") { fail .Input }
+    let result = request<Session>(client, "checkout/sessions/$id/expire", .Some(key.clone()), "")?
+    if !valid_session(result) || result.id != id || result.status != "expired" { fail .InvalidResponse }
+    result
+}

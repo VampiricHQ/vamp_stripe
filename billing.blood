@@ -1,0 +1,58 @@
+namespace vamp_stripe
+
+@derive(std.Json)
+pub struct Portal {
+    pub id: str
+    pub object: str
+    pub livemode: bool
+    pub customer: str
+    pub url: str
+}
+
+pub fn Client.create_portal(client: Client, customer: str, return_url: str, key: str)
+    -> Portal needs { http.Client } fails { ApiError } {
+    if !identifier(customer, "cus_") || !https(return_url) { fail .Input }
+    let body = ""
+    form(mut body, "customer", customer)
+    form(mut body, "return_url", return_url)
+    let result = request<Portal>(client, "billing_portal/sessions", .Some(key.clone()), body)?
+    if !identifier(result.id, "bps_") || result.object != "billing_portal.session" || result.livemode ||
+        result.customer != customer || !result.url.starts_with("https://billing.stripe.com/") ||
+        !https(result.url) { fail .InvalidResponse }
+    result
+}
+
+@derive(std.Json)
+pub struct Refund {
+    pub id: str
+    pub object: str
+    pub amount: u64
+    pub currency: str
+    pub payment_intent: str
+    pub status: str
+}
+
+priv fn valid_refund(result: Refund) -> bool {
+    identifier(result.id, "re_") && result.object == "refund" && result.amount > 0 &&
+        result.currency.len() == 3 && identifier(result.payment_intent, "pi_") && !result.status.is_empty()
+}
+
+/// Amounts are positive integers in the PaymentIntent currency's minor unit.
+pub fn Client.create_refund(client: Client, intent: str, amount: u64, key: str)
+    -> Refund needs { http.Client } fails { ApiError } {
+    if !identifier(intent, "pi_") || amount == 0 { fail .Input }
+    let body = ""
+    form(mut body, "payment_intent", intent)
+    form(mut body, "amount", "$amount")
+    let result = request<Refund>(client, "refunds", .Some(key.clone()), body)?
+    if !valid_refund(result) || result.amount != amount || result.payment_intent != intent { fail .InvalidResponse }
+    result
+}
+
+pub fn Client.retrieve_refund(client: Client, id: str)
+    -> Refund needs { http.Client } fails { ApiError } {
+    if !identifier(id, "re_") { fail .Input }
+    let result = request<Refund>(client, "refunds/$id", .None, "")?
+    if !valid_refund(result) || result.id != id { fail .InvalidResponse }
+    result
+}
