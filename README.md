@@ -6,6 +6,8 @@ A Blood 0.0.24 client for Stripe's v1 sandbox. Use hosted Checkout with existing
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Configure sandbox credentials and webhook handling in the app. Installation makes no Stripe requests.
+
 Run from a generated Vampiric app with Blood 0.0.24.
 
 ```sh

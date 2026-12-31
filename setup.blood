@@ -1,0 +1,5 @@
+namespace vamp_stripe.setup
+
+pub const SUMMARY: str = ""
+
+// The app supplies sandbox credentials and webhook configuration.
